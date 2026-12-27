@@ -1,0 +1,17 @@
+services:
+  ftpath-server:
+    build:
+      context: .
+      dockerfile: server.Dockerfile
+    network_mode: "host"
+    environment:
+      RUST_LOG: "warn"
+      SERVER: "1"
+      LOADING_LEVEL: "high"
+      WORKERS: "4"
+      SERVER_KEY: "<SERVER_KEY>"
+      LOGIN: "<LOGIN>"
+      PASSWORD: "<PASSWORD>"
+      SERVER_PORT: "21"
+      PASSIVE_PORTS: "50000-59999"  # data ports taken directly on the host (network_mode: host)
+    restart: always

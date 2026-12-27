@@ -1,0 +1,21 @@
+services:
+  ftpath-client:
+    build:
+      context: ..  # project root (current directory), not this subdirectory
+      dockerfile: client.Dockerfile
+    environment:
+      RUST_LOG: "warn"
+      LOADING_LEVEL: "high"
+      WORKERS: "4"
+      SERVER_HOST: "<EDIT: your ftp server>"
+      CRYPTO_KEY: "<CRYPTO_KEY>"
+      SERVER_KEY: "<SERVER_KEY>"  # same as the server's; encrypts index.bin
+      LOGIN: "<LOGIN>"            # must match the server
+      PASSWORD: "<PASSWORD>"      # must match the server
+      TCP_SOCKETS: "web-api:0.0.0.0:8080"         # <EDIT: local services>
+      SERVER_TCP_TARGET: "peer-api:0.0.0.0:8882"  # <EDIT: targets dialed by peers>
+      # UDP_SOCKETS: "dns:0.0.0.0:5533"
+      # SERVER_UDP_TARGET: "peer-dns:8.8.8.8:53"
+    ports:
+      - "8080:8080/tcp"  # <EDIT: match TCP_SOCKETS>
+    restart: always

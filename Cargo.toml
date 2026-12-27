@@ -1,0 +1,23 @@
+[package]
+name = "ftpath"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+libunftp = { version = "~0.27" }
+unftp-core = { version = "~0.1" }
+async-trait = { version = "~0.1" }
+bytes = { version = "~1.12"}
+uuid = { version = "~1.30", features = ["v4", "serde"] }
+log = { version = "~0.4", features = ["std", "serde"] }
+slog = { version = "~2.8" }
+slog-stdlog = { version = "~4.1" }
+tokio = { version = "~1.55", features = ["full"] }
+once_cell = { version = "~1.21.4" }
+env_logger = { version = "~0.11" }
+aes-gcm = { version = "~0.11" }
+hex = { version = "*" }
+rand = { version = "~0.10" }
+sha1 = "~0.11"
+gethostname = { version = "~1.1" }
+memory-stats = { version = "~1.2" }
