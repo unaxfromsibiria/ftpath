@@ -2,6 +2,8 @@
 
 This is an infrastructure project that connects components: a Rust application that moves TCP and UDP traffic between named services through a custom TCP server implementing FTP. The FTP server holds no real files - it keeps in-memory transfer channels between client services, while paths describe interaction points between services on the clients. The server does not implement access to any filesystem: even with a valid login and password an attacker gets no file access, and attempts to analyze the traffic do not make reverse engineering easier.
 
+[Someqtt](https://github.com/unaxfromsibiria/connect-you-ports/tree/main/someqtt) works well as a client-server application for forwarding infrastructure services into cloud environments, but it connects one way only - from the local client to the remote server. ftpath appeared when communication in both directions became necessary: clients publish their services and dial each other's services through the shared FTP server. Configuration styles and features are inherited from that project group and the goals are similar.
+
 ![ftpath overview](info.jpeg)
 
 ## Every client is a connection node

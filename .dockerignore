@@ -3,3 +3,4 @@ Makefile
 integration_tests/*
 venv/*
 infra/*
+pm/*
