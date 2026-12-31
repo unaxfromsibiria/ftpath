@@ -23,6 +23,7 @@ pub fn cipher_key_valid(key: &str) -> bool {
 pub enum DataMessageError {
     Malformed(String),
     BadPayload,
+    Cipher(String),
 }
 
 impl fmt::Display for DataMessageError {
@@ -30,6 +31,7 @@ impl fmt::Display for DataMessageError {
         match self {
             Self::Malformed(reason) => write!(f, "invalid message structure: {}", reason),
             Self::BadPayload => write!(f, "valid message structure but content cannot be decrypted"),
+            Self::Cipher(reason) => write!(f, "cipher operation failed: {}", reason),
         }
     }
 }
@@ -147,7 +149,7 @@ impl DataHandlerSettings {
         key_half: &[u8; SESSION_KEY_HALF_LEN],
         service: &Uuid,
         pool_size: u8,
-    ) -> Bytes {
+    ) -> Result<Bytes, DataMessageError> {
         let mut payload = Vec::with_capacity(HANDSHAKE_PAYLOAD_LEN);
         payload.extend_from_slice(key_half);
         let mut padding = vec![0u8; HANDSHAKE_PAYLOAD_LEN - SESSION_KEY_HALF_LEN];
@@ -183,7 +185,7 @@ impl DataHandlerSettings {
 
 pub trait DataHandler: Sized {
     fn new<T: EncryptionData>(settings: &T) -> Self;
-    fn make_data_message(&self, data: &[u8], service: &Uuid) -> Bytes;
+    fn make_data_message(&self, data: &[u8], service: &Uuid) -> Result<Bytes, DataMessageError>;
     fn make_quit_message(&self, service: &Uuid) -> Bytes;
     fn load_data_message(&self, data: &[u8]) -> Result<DataMsg, DataMessageError>;
 }
@@ -223,7 +225,7 @@ impl DataHandler for DataHandlerSettings {
         handler
     }
 
-    fn make_data_message(&self, data: &[u8], service: &Uuid) -> Bytes {
+    fn make_data_message(&self, data: &[u8], service: &Uuid) -> Result<Bytes, DataMessageError> {
         let (nonce_bytes, msg_data) = if self.encryption {
             if let Some(cipher) = &self.cipher {
                 let nonce = Nonce::generate();
@@ -232,12 +234,12 @@ impl DataHandler for DataHandlerSettings {
                     Ok(res) => (nonce_bytes, res),
                     Err(err) => {
                         error!("Message creation: Unexpected cipher using error: {}", err);
-                        // fallback to plaintext on error
-                        (Vec::new(), data.to_vec())
-                    }
+                        return Err(DataMessageError::Cipher(err.to_string()));
+                    },
                 }
             } else {
-                (Vec::new(), data.to_vec())
+                error!("Encryption enabled but cipher not initialized");
+                return Err(DataMessageError::Malformed("cipher not initialized".to_string()));
             }
         } else {
             (Vec::new(), data.to_vec())
@@ -248,7 +250,7 @@ impl DataHandler for DataHandlerSettings {
             nonce: nonce_bytes,
             data: Bytes::from(msg_data),
         };
-        msg.dump()
+        Ok(msg.dump())
     }
 
     fn make_quit_message(&self, service: &Uuid) -> Bytes {
@@ -258,13 +260,13 @@ impl DataHandler for DataHandlerSettings {
 
     fn load_data_message(&self, data: &[u8]) -> Result<DataMsg, DataMessageError> {
         let mut msg = match DataMsg::load(&Bytes::from(data.to_vec())) {
-            Ok(m) => m,
+            Ok(loaded) => loaded,
             Err(err) => return Err(DataMessageError::Malformed(format!("DataMsg load error: {}", err))),
         };
 
         if self.encryption && !msg.nonce.is_empty() {
             let nonce = match Nonce::try_from(msg.nonce.as_slice()) {
-                Ok(n) => n,
+                Ok(parsed_nonce) => parsed_nonce,
                 Err(_) => {
                     let err_msg = "Invalid nonce length".to_string();
                     error!("{}", err_msg);
@@ -283,7 +285,9 @@ impl DataHandler for DataHandlerSettings {
                 return Err(DataMessageError::Malformed("Encryption enabled but cipher not initialized".to_string()));
             }
         } else if self.encryption && msg.nonce.is_empty() && !msg.is_quit() {
-            error!("Encryption enabled but nonce is empty");
+            let err_msg = "Encryption enabled but nonce is empty".to_string();
+            error!("{}", err_msg);
+            return Err(DataMessageError::Malformed(err_msg));
         }
 
         Ok(msg)
@@ -330,7 +334,7 @@ mod tests {
         assert!(handler.cipher.is_none());
         let data = b"Hello, World!".to_vec();
         let service = get_uuid();
-        let packet = handler.make_data_message(&data, &service);
+        let packet = handler.make_data_message(&data, &service).expect("encrypt frame");
         let msg = DataMsg::load(&packet).expect("load msg");
         assert_eq!(msg.service, service);
         assert!(msg.nonce.is_empty());
@@ -348,7 +352,7 @@ mod tests {
         assert!(handler.cipher.is_some());
         let data = b"Secret Data".to_vec();
         let service = get_uuid();
-        let packet = handler.make_data_message(&data, &service);
+        let packet = handler.make_data_message(&data, &service).expect("encrypt frame");
         let msg = DataMsg::load(&packet).expect("load msg");
         assert_eq!(msg.service, service);
         assert!(!msg.nonce.is_empty());
@@ -374,7 +378,7 @@ mod tests {
         let handler_decrypt = DataHandlerSettings::new(&settings_decrypt);
         let data = b"Secret".to_vec();
         let service = get_uuid();
-        let packet = handler_encrypt.make_data_message(&data, &service);
+        let packet = handler_encrypt.make_data_message(&data, &service).expect("encrypt frame");
         match handler_decrypt.load_data_message(&packet.to_vec()) {
             Err(DataMessageError::BadPayload) => {},
             other => panic!("expected BadPayload error, got {:?}", other),
@@ -387,7 +391,7 @@ mod tests {
         let handler = DataHandlerSettings::new(&settings);
         assert!(handler.encryption_enabled());
         // valid packet from the same handler loads fine (control case)
-        let own_packet = handler.make_data_message(b"Secret", &get_uuid());
+        let own_packet = handler.make_data_message(b"Secret", &get_uuid()).expect("encrypt frame");
         assert!(handler.load_data_message(&own_packet).is_ok());
         // not a dumped message at all -> Malformed
         match handler.load_data_message(&vec![1u8, 2u8, 3u8]) {
@@ -397,14 +401,56 @@ mod tests {
     }
 
     #[test]
+    fn test_strict_mode_rejects_nonce_less_frames() {
+        let settings = TestEncryptionData { key: VALID_KEY.to_string() };
+        let handler = DataHandlerSettings::new(&settings);
+        assert!(handler.encryption_enabled());
+        let service = get_uuid();
+
+        // A plaintext payload (no nonce) must be rejected when encryption is on.
+        let forged_msg = DataMsg {
+            service,
+            nonce: Vec::new(),
+            data: Bytes::from(vec![1u8, 2, 3]),
+        };
+        let forged = forged_msg.dump();
+        match handler.load_data_message(&forged) {
+            Err(DataMessageError::Malformed(_)) => {},
+            other => panic!("expected Malformed for nonce-less frame, got {:?}", other),
+        }
+
+        // Quit markers stay plaintext by design and are still accepted.
+        let quit = DataMsg::new_quit(&service).dump();
+        let msg = handler.load_data_message(&quit).expect("quit marker accepted");
+        assert!(msg.is_quit());
+    }
+
+    #[test]
+    fn test_plaintext_mode_accepts_nonce_less_frames() {
+        // Without a key the channel stays plaintext: nonce-less frames load unchanged.
+        let settings = TestEncryptionData { key: EMPTY_KEY.to_string() };
+        let handler = DataHandlerSettings::new(&settings);
+        assert!(!handler.encryption_enabled());
+        let service = get_uuid();
+        let plain_msg = DataMsg {
+            service,
+            nonce: Vec::new(),
+            data: Bytes::from(b"open".to_vec()),
+        };
+        let plain = plain_msg.dump();
+        let msg = handler.load_data_message(&plain).expect("plaintext frame accepted");
+        assert_eq!(&msg.data[..], b"open");
+    }
+
+    #[test]
     fn test_encryption_nonce_uniqueness() {
         let settings = TestEncryptionData { key: VALID_KEY.to_string() };
         let handler = DataHandlerSettings::new(&settings);
         assert!(handler.encryption_enabled());
         let data = b"Repeated Secret Message".to_vec();
         let service = get_uuid();
-        let packet1 = handler.make_data_message(&data, &service);
-        let packet2 = handler.make_data_message(&data, &service);
+        let packet1 = handler.make_data_message(&data, &service).expect("encrypt frame");
+        let packet2 = handler.make_data_message(&data, &service).expect("encrypt frame");
         let msg1 = DataMsg::load(&packet1).expect("load msg");
         let msg2 = DataMsg::load(&packet2).expect("load msg");
 
@@ -486,7 +532,7 @@ mod tests {
         let handler = DataHandlerSettings::new(&settings);
         let service = get_uuid();
         let client_half = DataHandlerSettings::random_key_half();
-        let packet = handler.make_session_key_message(&client_half, &service, 4);
+        let packet = handler.make_session_key_message(&client_half, &service, 4).expect("encrypt handshake");
         let msg = handler.load_data_message(&packet).expect("load handshake");
         assert_eq!(msg.data.len(), HANDSHAKE_PAYLOAD_LEN);
         // The pool size rides in the first padding byte and survives the roundtrip.
@@ -507,11 +553,11 @@ mod tests {
         let data = b"session secret".to_vec();
         let service = get_uuid();
 
-        let packet = client_handler.make_data_message(&data, &service);
+        let packet = client_handler.make_data_message(&data, &service).expect("encrypt frame");
         let msg = server_handler.load_data_message(&packet).expect("server decrypt");
         assert_eq!(msg.data, data);
 
-        let reply = server_handler.make_data_message(&data, &service);
+        let reply = server_handler.make_data_message(&data, &service).expect("encrypt frame");
         let reply_msg = client_handler.load_data_message(&reply).expect("client decrypt");
         assert_eq!(reply_msg.data, data);
     }
@@ -524,13 +570,13 @@ mod tests {
         let data = b"cross key".to_vec();
         let service = get_uuid();
 
-        let main_packet = main.make_data_message(&data, &service);
+        let main_packet = main.make_data_message(&data, &service).expect("encrypt frame");
         match session.load_data_message(&main_packet) {
             Err(DataMessageError::BadPayload) => {},
             other => panic!("expected BadPayload for main-key packet in session handler, got {:?}", other),
         }
 
-        let session_packet = session.make_data_message(&data, &service);
+        let session_packet = session.make_data_message(&data, &service).expect("encrypt frame");
         match main.load_data_message(&session_packet) {
             Err(DataMessageError::BadPayload) => {},
             other => panic!("expected BadPayload for session-key packet in main handler, got {:?}", other),

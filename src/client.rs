@@ -182,7 +182,9 @@ pub async fn publish_index(settings: &Settings, ftp: &mut FtpClient, server_id: 
     let enc_settings = ServerKeyEnclosure(settings.server_key.clone());
     let handler = DataHandlerSettings::new(&enc_settings);
     let service_uuid = settings.client_name;
-    let encrypted = handler.make_data_message(&payload, &service_uuid);
+    let encrypted = handler.make_data_message(
+        &payload, &service_uuid
+    ).map_err(|err| format!("encrypt index.bin: {}", err))?;
 
     let path = format!("/{}", settings.client_name.as_simple());
     ftp.store_bytes(&format!("{}/index.bin", path), &encrypted).await?;
@@ -224,7 +226,8 @@ pub async fn handshake_initiator(
         return Ok(([0u8; 32], 0));
     }
     let our_half = DataHandlerSettings::random_key_half();
-    let msg = main_handler.make_session_key_message(&our_half, service, pool_size);
+    let msg = main_handler.make_session_key_message(&our_half, service, pool_size)
+        .map_err(|err| format!("encrypt session key message: {}", err))?;
     ftp_write.store_bytes(
         &format!("{}info-client.bin", channel_path), &msg
     ).await.map_err(|err| format!("store info-client.bin: {}", err))?;
@@ -259,7 +262,8 @@ pub async fn handshake_target(
     let (their_half, their_pool) = decrypt_key_half(main_handler, &their_msg)?;
 
     let our_half = DataHandlerSettings::random_key_half();
-    let msg = main_handler.make_session_key_message(&our_half, service, pool_size);
+    let msg = main_handler.make_session_key_message(&our_half, service, pool_size)
+        .map_err(|err| format!("encrypt session key message: {}", err))?;
     ftp_write.store_bytes(
         &format!("{}info-server.bin", channel_path), &msg
     ).await.map_err(|err| format!("store info-server.bin: {}", err))?;
@@ -779,7 +783,7 @@ mod tests {
         let handler = main.with_session_key(&key);
         assert!(handler.encryption_enabled());
         let svc = Uuid::new_v4();
-        let packet = handler.make_data_message(b"test", &svc);
+        let packet = handler.make_data_message(b"test", &svc).expect("encrypt test frame");
         let msg = handler.load_data_message(&packet).unwrap();
         assert_eq!(&msg.data[..], b"test");
     }

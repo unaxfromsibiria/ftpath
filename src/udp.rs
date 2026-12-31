@@ -295,7 +295,14 @@ async fn write_datagram(
     stor_path: &str,
     data: &[u8],
 ) -> bool {
-    let msg = handler.make_data_message(data, service);
+    let msg = match handler.make_data_message(data, service) {
+        Ok(msg) => msg,
+        Err(err) => {
+            error!("UDP frame encryption failed: {}", err);
+            stats.add_err(1);
+            return false;
+        },
+    };
     let mut framed = BytesMut::new();
     write_framed(&mut framed, &msg);
     if stor_stream.write_all(&framed).await.is_ok() {

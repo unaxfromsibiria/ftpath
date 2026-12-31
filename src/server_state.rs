@@ -652,7 +652,8 @@ mod tests {
         let payload = index::build_payload(client, server_id, services).unwrap();
         struct K(String);
         impl EncryptionData for K { fn main_cipher_key(&self) -> String { self.0.clone() } }
-        DataHandlerSettings::new(&K(KEY.to_string())).make_data_message(&payload, client)
+        let handler = DataHandlerSettings::new(&K(KEY.to_string()));
+        handler.make_data_message(&payload, client).expect("encrypt index payload")
     }
 
     /// Append a framed message ([u32_le len][payload]) to a buffer.

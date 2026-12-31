@@ -72,7 +72,14 @@ async fn pump_socket_to_channel(
                         break StorEnd::Final;
                     },
                     Ok(n) => {
-                        let msg = handler.make_data_message(&buf[..n], &service);
+                        let msg = match handler.make_data_message(&buf[..n], &service) {
+                            Ok(msg) => msg,
+                            Err(err) => {
+                                error!("Frame encryption failed: {}", err);
+                                stats.add_err(1);
+                                break StorEnd::Final;
+                            },
+                        };
                         let mut framed = BytesMut::new();
                         write_framed(&mut framed, &msg);
                         if stream.write_all(&framed).await.is_err() {
