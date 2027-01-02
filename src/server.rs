@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use libunftp::ServerBuilder;
-use log::{error, info};
+use log::info;
 use slog::{Drain, Key, KV, Level, OwnedKVList, Record, Serializer};
 use uuid::Uuid;
 
@@ -12,6 +12,7 @@ use crate::{
     server_state::{SWEEP_INTERVAL, ServerState},
     settings::Settings,
     stat::{add_security_event, periodic_dump},
+    utils,
 };
 
 /// libunftp logs every passive-port open, transfer result and DELE at info level; scanner polling makes it spam.
@@ -82,11 +83,20 @@ impl Drain for NoisyLogDrain {
     }
 }
 
+/// Crash with a logged reason when a critical task ends; panics are already printed by the panic hook.
+fn fatal_task(name: &str, res: Result<(), tokio::task::JoinError>) -> ! {
+    match res {
+        Ok(()) => utils::fatal_exit(&format!("{} task ended unexpectedly", name)),
+        Err(err) if err.is_panic() => utils::fatal_exit(&format!("{} task panicked (see panic output above)", name)),
+        Err(err) => utils::fatal_exit(&format!("{} task failed: {}", name, err)),
+    }
+}
+
 pub async fn run(settings: Settings) {
     let state = Arc::new(ServerState::new(Uuid::new_v4(), &settings));
     info!("FTP server id: {}", state.server_id);
     // Periodic cleanup of idle transfers and tombstones; also pushes stat counters into the dump.
-    {
+    let mut sweep_handle = {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             loop {
@@ -95,17 +105,17 @@ pub async fn run(settings: Settings) {
                 st.flush_stats().await;
                 st.push_state_metrics().await;
             }
-        });
-    }
+        })
+    };
 
     // Periodic statistics dump to file with memory/uptime metrics.
-    {
+    let mut dump_handle = {
         let stat_delay = settings.stat_delay;
         let stat_filepath = settings.stat_filepath.clone();
         tokio::spawn(async move {
             periodic_dump(&stat_filepath, stat_delay).await;
-        });
-    }
+        })
+    };
 
     let ftp_logger = slog::Logger::root(NoisyLogDrain.fuse(), slog::o!());
     // libunftp requires a &'static str greeting; leak the configured banner once per process.
@@ -119,11 +129,18 @@ pub async fn run(settings: Settings) {
     match builder.build() {
         Ok(server) => {
             info!("FTP server listening on {}", addr);
-            if let Err(err) = server.listen(addr).await {
-                error!("FTP server stopped with error: {}", err);
+            // Fail-fast: the listener ending or a critical task dying leaves a half-alive
+            // server, so log the cause and crash for an external supervisor to restart us.
+            tokio::select! {
+                res = server.listen(addr) => match res {
+                    Ok(()) => utils::fatal_exit("FTP listener stopped without error"),
+                    Err(err) => utils::fatal_exit(&format!("FTP listener failed: {}", err)),
+                },
+                res = &mut sweep_handle => fatal_task("sweep", res),
+                res = &mut dump_handle => fatal_task("statistics dump", res),
             }
         },
-        Err(err) => error!("Failed to build FTP server: {}", err),
+        Err(err) => utils::fatal_exit(&format!("failed to build FTP server: {}", err)),
     }
 }
 

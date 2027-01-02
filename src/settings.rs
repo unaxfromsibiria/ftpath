@@ -410,6 +410,8 @@ pub struct CliOverrides {
     pub workers: Option<usize>,
     pub genkey: Option<usize>,
     pub stat: bool,
+    /// --health present; the inner value is an explicit age threshold in seconds (None derives it from STAT_SHOW_INTERVAL).
+    pub health: Option<Option<u64>>,
 }
 
 pub enum CliParseResult {
@@ -473,6 +475,21 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliParseResult, String> {
                     None => true,
                 };
             }
+            "health" => {
+                let explicit = match inline {
+                    Some(v) => Some(v.parse::<u64>().map_err(|_| format!("invalid value for --health: '{}'", v))?),
+                    // Only a bare numeric argument is taken as the threshold value.
+                    None if i + 1 < args.len() && !args[i + 1].starts_with('-') => {
+                        let raw = args[i + 1].clone();
+                        match raw.parse::<u64>() {
+                            Ok(value) => { i += 1; Some(value) },
+                            Err(err) => return Err(format!("invalid value for --health: '{}'", err)),
+                        }
+                    },
+                    None => None,
+                };
+                overrides.health = Some(explicit);
+            }
             "workers" => {
                 let raw = if let Some(v) = inline {
                     v
@@ -507,6 +524,11 @@ pub fn default_stat_filepath() -> String {
     }
 }
 
+/// Stats file dump interval in seconds (STAT_SHOW_INTERVAL); --health derives its default threshold from it.
+pub fn stat_show_interval_secs() -> u64 {
+    _read_env_uint(ENV_STAT_SHOW_INTERVAL, true, 180) as u64
+}
+
 pub fn create_settings(overrides: &CliOverrides) -> Settings {
     let is_server = overrides.is_server.unwrap_or_else(|| _read_env_bool(ENV_IS_SERVER, true, false));
     let cipher_key = _read_env_str(ENV_KEY_CIPHER, is_server);
@@ -520,7 +542,7 @@ pub fn create_settings(overrides: &CliOverrides) -> Settings {
     // UDP channel pool size; 0 keeps the derivation in effective_pool_size().
     let ftp_pool_size = _read_env_uint(ENV_FTP_CLIENT_POOL_SIZE, true, 0);
     let stat_filepath = default_stat_filepath();
-    let stat_delay = Duration::from_secs(_read_env_uint(ENV_STAT_SHOW_INTERVAL, true, 180) as u64);
+    let stat_delay = Duration::from_secs(stat_show_interval_secs());
     let stat_save_iter = Duration::from_secs(
         _read_env_uint(ENV_STAT_SAVE_INTERVAL, true, if is_server {2} else {1}) as u64
     ) + Duration::from_millis(rand::random_range(100..500));
@@ -710,6 +732,41 @@ mod tests {
             _ => panic!("expected Args"),
         };
         assert!(!args.stat);
+    }
+
+    #[test]
+    fn test_cli_health_flag() {
+        // Bare flag: present without an explicit threshold.
+        let args = match parse_cli_args(&["--health".to_string()]) {
+            Ok(CliParseResult::Args(args)) => args,
+            _ => panic!("expected Args"),
+        };
+        assert_eq!(args.health, Some(None));
+
+        // Inline and separate-value forms carry the threshold.
+        let args = match parse_cli_args(&["--health=300".to_string()]) {
+            Ok(CliParseResult::Args(args)) => args,
+            _ => panic!("expected Args"),
+        };
+        assert_eq!(args.health, Some(Some(300)));
+
+        let args = match parse_cli_args(&["--health".to_string(), "45".to_string()]) {
+            Ok(CliParseResult::Args(args)) => args,
+            _ => panic!("expected Args"),
+        };
+        assert_eq!(args.health, Some(Some(45)));
+
+        // A following flag is not consumed as the threshold.
+        let args = match parse_cli_args(&["--health".to_string(), "--stat".to_string()]) {
+            Ok(CliParseResult::Args(args)) => args,
+            _ => panic!("expected Args"),
+        };
+        assert_eq!(args.health, Some(None));
+        assert!(args.stat);
+
+        // Garbage values are rejected.
+        assert!(parse_cli_args(&["--health=abc".to_string()]).is_err());
+        assert!(parse_cli_args(&["--health".to_string(), "xyz".to_string()]).is_err());
     }
 
     #[test]

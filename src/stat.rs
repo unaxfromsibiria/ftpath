@@ -8,6 +8,10 @@ use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 pub const MEMORY_MODE: &str = "memory";
+/// Global metric key: unix seconds of the last successful two-way exchange (client health-check source).
+pub const TRAFFIC_TS_METRIC: &str = "traffic_ts";
+/// Global metric key: process uptime in minutes, refreshed by periodic_dump.
+pub const UPTIME_METRIC: &str = "uptime";
 
 struct Stat {
     // { service_name: (incoming, outgoing) }
@@ -163,7 +167,7 @@ pub async fn periodic_dump(filepath: &str, interval: Duration) {
     let start_time = Instant::now();
     loop {
         sleep(interval).await;
-        update_metric("uptime", (start_time.elapsed().as_secs() / 60) as usize, false).await;
+        update_metric(UPTIME_METRIC, (start_time.elapsed().as_secs() / 60) as usize, false).await;
         if let Some(usage) = memory_stats::memory_stats() {
             update_metric("physical_mem_kb", (usage.physical_mem / 1024) as usize, false).await;
             update_metric("virtual_mem_kb", (usage.virtual_mem / 1024) as usize, false).await;

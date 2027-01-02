@@ -19,3 +19,13 @@ services:
     ports:
       - "8080:8080/tcp"  # <EDIT: match TCP_SOCKETS>
     restart: always
+    # Health-check on the two-way traffic metric (traffic_ts in STAT_FILE, default /tmp/stat.txt):
+    # exit 1 when the last exchange is older than N seconds. Granularity is bounded by
+    # STAT_SHOW_INTERVAL (default 180s) — lower it for strict thresholds; start_period must
+    # cover the first dump. Not enabled yet: observe the stability fixes first.
+    # healthcheck:
+    #   test: ["CMD", "./ftpath", "--health", "300"]
+    #   interval: 60s
+    #   timeout: 5s
+    #   retries: 3
+    #   start_period: 240s

@@ -70,6 +70,20 @@ fn main() {
         }
         return;
     }
+
+    if let Some(threshold) = overrides.health {
+        // Default threshold: stat dump interval + 1s, so a fresh dump always passes.
+        let dump_interval = settings::stat_show_interval_secs();
+        let threshold = threshold.unwrap_or(dump_interval + 1);
+        match utils::check_health(&settings::default_stat_filepath(), threshold, dump_interval) {
+            Ok(msg) => println!("{}", msg),
+            Err(msg) => {
+                eprintln!("Health check failed: {}", msg);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let settings = settings::create_settings(&overrides);
     utils::main_info(&settings);
     // Workers optional: 0/unset means tokio auto-detects CPU cores, otherwise the explicit count applies.

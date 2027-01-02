@@ -10,6 +10,9 @@ use tokio::time::{Duration, timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound for reading a whole data stream to end (info files and LIST results are small):
+/// a stalled server data connection must not hang the scanner or handshake forever.
+const DATA_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 // FTP reply code prefixes checked by the client.
 const REPLY_GREETING: &str = "220";
@@ -80,6 +83,15 @@ pub fn parse_pasv_addr(line: &str) -> Result<SocketAddr, FtpError> {
     ).map(|ip| SocketAddr::new(ip, full_port))
 }
 
+/// Read a data stream to end under DATA_READ_TIMEOUT; Err(Timeout) when the server stalls mid-transfer.
+async fn read_data_to_end(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), FtpError> {
+    match timeout(DATA_READ_TIMEOUT, stream.read_to_end(buf)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(FtpError::Io(err)),
+        Err(_) => Err(FtpError::Timeout),
+    }
+}
+
 /// Owns a TCP connection to the FTP server control channel.
 pub struct FtpClient {
     reader: BufReader<OwnedReadHalf>,
@@ -140,7 +152,7 @@ impl FtpClient {
     pub async fn retrieve_bytes(&mut self, path: &str) -> Result<Vec<u8>, FtpError> {
         let mut stream = self.open_data_channel("RETR", path).await?;
         let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await?;
+        read_data_to_end(&mut stream, &mut buf).await?;
         drop(stream);
         let reply = self.read_reply().await?;
         if !is_transfer_ok(&reply) {
@@ -172,7 +184,7 @@ impl FtpClient {
     pub async fn list_dir(&mut self, path: &str) -> Result<Vec<String>, FtpError> {
         let mut stream = self.open_data_channel("LIST", path).await?;
         let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await?;
+        read_data_to_end(&mut stream, &mut buf).await?;
         drop(stream);
         let reply = self.read_reply().await?;
         if !is_transfer_ok(&reply) {

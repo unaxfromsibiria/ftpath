@@ -5,7 +5,7 @@ use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::net::UdpSocket;
@@ -19,9 +19,10 @@ use crate::index;
 use crate::listing::{CHECKSUM_LEN, entry_key, listing_checksum};
 use crate::paths::{ChannelDirection, parse_channel_dir, uuid_part};
 use crate::settings::{EncryptionData, LoadingParams, Settings, code_name};
-use crate::stat::{periodic_dump, update_traffic_stats};
+use crate::stat::{TRAFFIC_TS_METRIC, periodic_dump, update_metric, update_traffic_stats};
 use crate::tcp::{handle_local_connection, handle_target_connection};
 use crate::udp;
+use crate::utils;
 
 /// Poll attempts while waiting for the peer's handshake file; each attempt sleeps HANDSHAKE_POLL_INTERVAL.
 const HANDSHAKE_POLL_ATTEMPTS: usize = 150;
@@ -280,11 +281,16 @@ fn decrypt_key_half(handler: &DataHandlerSettings, msg_bytes: &[u8]) -> Result<(
     DataHandlerSettings::extract_session_key_half(&msg).ok_or_else(|| "invalid session key message from peer".to_string())
 }
 
-/// Flush accumulated counters into the traffic stats (no-op when all zero).
+/// Flush accumulated counters into the traffic stats; a two-way exchange stamps the health metric.
 pub(crate) async fn flush_stats(stats: &ConnStats, service_name: &str) {
     let (in_bytes, out_bytes, err_count) = stats.take();
     if in_bytes > 0 || out_bytes > 0 || err_count > 0 {
         update_traffic_stats(service_name, in_bytes, out_bytes, err_count).await;
+    }
+    // Successful exchange = traffic flowed both ways since the last take (handshake bypasses ConnStats).
+    if in_bytes > 0 && out_bytes > 0 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        update_metric(TRAFFIC_TS_METRIC, now as usize, false).await;
     }
 }
 
@@ -531,23 +537,23 @@ pub async fn run(settings: Settings) {
     let listing = ListingWatch::new();
 
     // Spawn publisher and target scanner if we have targets to publish/scan for.
-    let mut handles = Vec::new();
+    let mut set = tokio::task::JoinSet::new();
     if !settings.tcp_targets.is_empty() || !settings.udp_targets.is_empty() {
         let s = Arc::clone(&settings);
         let rx = shutdown_rx.clone();
-        handles.push(tokio::spawn(run_index_publisher(s, server_id_rx, rx)));
+        set.spawn(run_index_publisher(s, server_id_rx, rx));
 
         let s = Arc::clone(&settings);
         let lw = listing.clone();
         let rx = shutdown_rx.clone();
-        handles.push(tokio::spawn(run_target_scanner(s, server_id_tx, lw, rx)));
+        set.spawn(run_target_scanner(s, server_id_tx, lw, rx));
     }
 
     // Periodic statistics dump to file with memory/uptime metrics.
     {
         let stat_delay = settings.stat_delay;
         let stat_filepath = settings.stat_filepath.clone();
-        tokio::spawn(async move {
+        set.spawn(async move {
             periodic_dump(&stat_filepath, stat_delay).await;
         });
     }
@@ -561,7 +567,7 @@ pub async fn run(settings: Settings) {
         let name = service_name.clone();
         let lw = listing.clone();
         let rx = shutdown_rx.clone();
-        let handle = tokio::spawn(async move {
+        set.spawn(async move {
             for (ip, port) in addrs {
                 let listener = match TcpListener::bind((ip, port)).await {
                     Ok(l) => l,
@@ -594,7 +600,6 @@ pub async fn run(settings: Settings) {
                 }
             }
         });
-        handles.push(handle);
     }
 
     // Spawn UDP listeners for each UDP_SOCKETS entry; peers are demuxed by address inside udp.rs.
@@ -607,7 +612,7 @@ pub async fn run(settings: Settings) {
             let name = service_name.clone();
             let lw = listing.clone();
             let rx = shutdown_rx.clone();
-            handles.push(tokio::spawn(async move {
+            set.spawn(async move {
                 match UdpSocket::bind((ip, port)).await {
                     Ok(socket) => {
                         info!("Listening UDP on {}:{}", ip, port);
@@ -615,19 +620,32 @@ pub async fn run(settings: Settings) {
                     },
                     Err(err) => error!("Failed to bind UDP {}:{}: {}", ip, port, err),
                 }
-            }));
+            });
         }
     }
 
-    // Wait for Ctrl-C, then signal all tasks to shut down and reap them.
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        warn!("Ctrl-C handler failed: {}", err);
+    // Wait for Ctrl-C; a critical task ending first means a half-alive process, so log
+    // the cause and crash for an external supervisor to restart us.
+    while !set.is_empty() {
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                if let Err(err) = res {
+                    warn!("Ctrl-C handler failed: {}", err);
+                }
+                break;
+            },
+            joined = set.join_next() => match joined {
+                Some(Ok(())) => utils::fatal_exit("a critical task ended unexpectedly before shutdown"),
+                Some(Err(err)) if err.is_panic() => utils::fatal_exit("a critical task panicked (see panic output above)"),
+                Some(Err(err)) => utils::fatal_exit(&format!("a critical task failed: {}", err)),
+                None => utils::fatal_exit("the critical task set drained unexpectedly"),
+            },
+        }
     }
     info!("Shutting down");
     let _ = shutdown_tx.send(true);
-    for h in handles {
-        let _ = h.await;
-    }
+    // Reap the remaining tasks after the shutdown signal.
+    while set.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
@@ -762,6 +780,24 @@ mod tests {
         stats.add_err(1);
         assert_eq!(stats.take(), (10, 20, 1));
         assert_eq!(stats.take(), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn test_flush_stats_stamps_traffic_ts_only_on_two_way_exchange() {
+        use crate::stat::get_metric;
+        // One-way flows must not stamp the metric (handshake bypasses ConnStats entirely).
+        let stats = ConnStats::default();
+        stats.add_in(10);
+        flush_stats(&stats, "test_svc_ts").await;
+        assert_eq!(get_metric(TRAFFIC_TS_METRIC).await, 0);
+        stats.add_out(5);
+        flush_stats(&stats, "test_svc_ts").await;
+        assert_eq!(get_metric(TRAFFIC_TS_METRIC).await, 0);
+        // Both directions within one flush interval stamp it.
+        stats.add_in(3);
+        stats.add_out(7);
+        flush_stats(&stats, "test_svc_ts").await;
+        assert!(get_metric(TRAFFIC_TS_METRIC).await > 0);
     }
 
     #[test]

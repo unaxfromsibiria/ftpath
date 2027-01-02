@@ -402,6 +402,7 @@ impl ServerState {
                 return;
             }
             state.bytes_out.fetch_add(first.len() as u64, Ordering::Relaxed);
+            let mut since_touch = 0usize;
             while let Some(chunk) = rx.recv().await {
                 if writer.write_all(&chunk).await.is_err() || writer.write_all(&state.listing_checksum()).await.is_err() {
                     // Session died mid-stream: keep the channel alive for a re-opened RETR.
@@ -409,6 +410,12 @@ impl ServerState {
                     break;
                 }
                 state.bytes_out.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                since_touch += 1;
+                // Keep the idle timestamp fresh during long low-rate deliveries (mirror of pump_frames).
+                if since_touch >= TOUCH_EVERY_FRAMES {
+                    state.touch_transfer(&svc, &tfr, idx);
+                    since_touch = 0;
+                }
             }
         });
         Ok(Box::new(reader))
@@ -898,6 +905,45 @@ mod tests {
         let mut out = vec![0u8; 6];
         reader2.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"second");
+    }
+
+    #[tokio::test]
+    async fn test_open_stream_refreshes_idle_during_slow_delivery() {
+        let st = Arc::new(state_with(Uuid::new_v4()));
+        let dir = "/deadbeef-a12345678/";
+        // Buffer more frames than TOUCH_EVERY_FRAMES so the forwarder must touch mid-stream.
+        let mut input = Vec::new();
+        for i in 0..(TOUCH_EVERY_FRAMES + 4) {
+            write_frame(&mut input, &format!("chunk-{}", i).into_bytes());
+        }
+        st.put_bytes(&format!("{}stream.dat", dir), &mut Cursor::new(input)).await.unwrap();
+        let mut reader = st.open_stream(&format!("{}stream.dat", dir)).await.unwrap();
+        // Simulate a long-running transfer whose idle timestamp went stale.
+        {
+            let mut inner = st.inner.write().unwrap();
+            inner.transfers.get_mut(&("deadbeef".to_string(), "12345678".to_string(), None)).unwrap().last =
+                Instant::now() - IDLE_LIMIT - Duration::from_secs(1);
+        }
+        // The forwarder drains the buffered chunks on its own; wait for it to refresh `last`.
+        let refreshed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let fresh = {
+                    let inner = st.inner.read().unwrap();
+                    let entry = inner.transfers.get(&("deadbeef".to_string(), "12345678".to_string(), None)).unwrap();
+                    Instant::now().duration_since(entry.last) < IDLE_LIMIT / 2
+                };
+                if fresh { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        assert!(refreshed.is_ok(), "idle timestamp was not refreshed during delivery");
+        // With a fresh timestamp the sweep must keep the transfer alive.
+        st.sweep();
+        let inner = st.inner.read().unwrap();
+        assert!(!inner.transfers.get(&("deadbeef".to_string(), "12345678".to_string(), None)).unwrap().closed);
+        // Drain one chunk so the reader stays valid until the end of the test.
+        let mut pre = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut pre)).await.unwrap().unwrap();
     }
 
     #[test]

@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use log::error;
 
 use crate::crypto::cipher_key_valid;
 use crate::paths::uuid_part;
 use crate::settings::{
     Settings, DEFAULT_FTP_PORT, DEFAULT_GREETING, DEFAULT_LOGIN, DEFAULT_PASSIVE_PORTS, SESSION_KEY_LEN, code_name
 };
-use crate::stat::{MEMORY_MODE, memory_content};
+use crate::stat::{MEMORY_MODE, TRAFFIC_TS_METRIC, UPTIME_METRIC, memory_content};
 
 const B85_ALPHABET: &[u8; 85] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
 
@@ -113,7 +116,7 @@ pub fn print_env_help() {
         ("SERVER_UDP_TARGET", "target UDP services as 'service:host:port;...' (host may be IP or domain)".to_string()),
         ("STAT_FILE", "statistics file path (default: /tmp/stat.txt); use 'memory' to keep stats in process memory instead of a file".to_string()),
         ("STAT_SAVE_INTERVAL", "stats save interval in seconds (server default: 2, client default: 1)".to_string()),
-        ("STAT_SHOW_INTERVAL", "stats display interval in seconds (default: 180)".to_string()),
+        ("STAT_SHOW_INTERVAL", "stats display interval in seconds (default: 180); bounds --health granularity, lower it for strict thresholds".to_string()),
         ("TCP_SOCKETS", "local listening sockets as 'service:ip:port;...'".to_string()),
         ("UDP_CONNECTION_IDLE_LIMIT", "idle timeout for a UDP peer session in seconds (default: 120); the side that times out sends a quit marker and closes the session".to_string()),
         ("UDP_SOCKETS", "local listening UDP sockets as 'service:ip:port;...'".to_string()),
@@ -139,6 +142,8 @@ pub fn print_usage(bin_name: &str) {
     println!("  --workers <N>      tokio worker threads; 0 or unset means auto-detect CPU cores");
     println!("  --genkey [N]       generate a random cipher key of N bytes in hex and exit (default: {}, AES-256)", SESSION_KEY_LEN);
     println!("  --stat             read statistics (file STAT_FILE, default /tmp/stat.txt; 'memory' reads the in-process buffer) and print it as a table");
+    println!("  --health [N]       check the last two-way exchange age from STAT_FILE and exit: 0 when fresh, 1 when stale");
+    println!("                     (default threshold: STAT_SHOW_INTERVAL + 1s; N <= interval only warns — dump granularity is too coarse)");
     println!("  -h, --help         print this help message and exit");
     println!();
     print_env_help();
@@ -270,6 +275,57 @@ pub fn show_stat_table(filepath: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Log the cause and exit non-zero so an external supervisor restarts a clean process.
+pub fn fatal_exit(reason: &str) -> ! {
+    error!("FATAL: {}. Crashing the process now; an external supervisor must restart it.", reason);
+    std::process::exit(1);
+}
+
+/// Health check for --health: a missing stat file is normal (nothing dumped yet), any other read error fails.
+pub fn check_health(filepath: &str, threshold_secs: u64, dump_interval_secs: u64) -> Result<String, String> {
+    match fs::read_to_string(filepath) {
+        Ok(content) => check_health_content(&content, threshold_secs, dump_interval_secs),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(format!("no statistics file '{}' yet", filepath))
+        },
+        Err(err) => Err(format!("failed to read statistics file '{}': {}", filepath, err)),
+    }
+}
+
+/// Core --health logic over stat file content: the traffic_ts metric age must stay under the threshold.
+fn check_health_content(content: &str, threshold_secs: u64, dump_interval_secs: u64) -> Result<String, String> {
+    // Dump granularity cannot tell "hung" from "not dumped yet": warn but pass.
+    if threshold_secs <= dump_interval_secs {
+        return Ok(format!(
+            "warning: threshold {}s does not exceed the stat dump interval {}s; lower STAT_SHOW_INTERVAL for a strict check",
+            threshold_secs,
+            dump_interval_secs
+        ));
+    }
+    let rows = parse_stat_content(content);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let metric_value = |key: &str| -> Option<u64> {
+        rows.get(key).and_then(|row| row.metric.as_deref()).and_then(|v| v.parse().ok())
+    };
+    match metric_value(TRAFFIC_TS_METRIC) {
+        Some(ts) => {
+            let age = now.saturating_sub(ts);
+            if age > threshold_secs {
+                Err(format!("last exchange {}s ago exceeds the {}s threshold", age, threshold_secs))
+            } else {
+                Ok(format!("last exchange {}s ago (threshold {}s)", age, threshold_secs))
+            }
+        },
+        // No exchange recorded: fail only when the process has been alive longer than the dump interval.
+        None => match metric_value(UPTIME_METRIC) {
+            Some(mins) if mins.saturating_mul(60) >= dump_interval_secs => {
+                Err(format!("no exchange recorded while the process is alive {}min", mins))
+            },
+            _ => Ok("no exchange recorded yet".to_string()),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +420,46 @@ metrics:
     #[test]
     fn test_build_stat_table_empty() {
         assert_eq!(build_stat_table(""), "(no statistics recorded)");
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    #[test]
+    fn test_check_health_fresh_and_stale() {
+        let now = now_secs();
+        let fresh = format!("metrics:\n  target traffic_ts value: {}\n", now - 5);
+        assert!(check_health_content(&fresh, 300, 180).is_ok());
+        let stale = format!("metrics:\n  target traffic_ts value: {}\n", now - 1000);
+        let err = check_health_content(&stale, 300, 180).expect_err("stale metric must fail");
+        assert!(err.contains("exceeds"), "unexpected message: {}", err);
+    }
+
+    #[test]
+    fn test_check_health_threshold_not_above_interval_warns() {
+        // Threshold <= dump interval: granularity is too coarse, warn but pass even with a stale metric.
+        let now = now_secs();
+        let stale = format!("metrics:\n  target traffic_ts value: {}\n", now - 10000);
+        let msg = check_health_content(&stale, 60, 180).expect("must pass with warning");
+        assert!(msg.contains("warning"), "unexpected message: {}", msg);
+    }
+
+    #[test]
+    fn test_check_health_missing_metric_uses_uptime() {
+        // No exchange recorded and the process is alive longer than the dump interval: fail.
+        let long_alive = "metrics:\n  target uptime value: 10\n";
+        assert!(check_health_content(long_alive, 300, 180).is_err());
+        // Young process (or no uptime info): pass — it may simply not have exchanged yet.
+        let young = "metrics:\n  target uptime value: 1\n";
+        assert!(check_health_content(young, 300, 180).is_ok());
+        assert!(check_health_content("", 300, 180).is_ok());
+    }
+
+    #[test]
+    fn test_check_health_missing_file_is_ok() {
+        let msg = check_health("/tmp/ftpath_no_such_stat_file.txt", 300, 180).expect("missing file must pass");
+        assert!(msg.contains("no statistics file"), "unexpected message: {}", msg);
     }
 
     #[test]
