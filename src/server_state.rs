@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use log::{debug, info};
+use log::{debug, error, info};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use unftp_core::storage::{Error, ErrorKind};
@@ -440,7 +440,11 @@ impl ServerState {
             PathKind::ClientDir(cid, Some(name)) if name == "index.bin" => {
                 let mut data = Vec::new();
                 input.read_to_end(&mut data).await.map_err(transient)?;
-                self.register_index(cid, &data).map_err(permanent)?;
+                // The FTP 550 reply is generic; log the real reason (e.g. stale server id) for diagnosis.
+                self.register_index(cid, &data).map_err(|reason| {
+                    error!("Rejected index.bin from client {}: {}", cid, reason);
+                    permanent(reason)
+                })?;
                 Ok(data.len() as u64)
             },
             PathKind::Channel(svc, tfr, dir, idx, name) => {
